@@ -43,8 +43,10 @@ def key_points(df: pd.DataFrame) -> dict[float, str]:
     return dict(sorted(pts.items()))
 
 
-def fmt_money(v: float) -> str:
-    if v is None or pd.isna(v):
+def fmt_money(v) -> str:
+    from .parsers import to_number
+    v = to_number(v)
+    if v is None:
         return "-"
     if abs(v) >= 10_000:
         return f"{v / 10_000:,.1f}萬".replace(".0萬", "萬")

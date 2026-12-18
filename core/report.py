@@ -9,6 +9,7 @@ import pandas as pd
 from .analysis import nine_grid_status
 from .categories import COVERAGE_ITEMS, SECTIONS
 from .charts import fmt_money
+from .parsers import to_number
 
 CSS = """
 <style>
@@ -44,9 +45,14 @@ SECTION_COLORS = {
 
 
 def _money(v, unit=""):
-    if v is None or (isinstance(v, float) and pd.isna(v)) or v == 0:
+    """金額格式化；空白、文字、NaN 都不會出錯。認不出數字的文字原樣顯示。"""
+    num = to_number(v)
+    if num is None:
+        text = "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v).strip()
+        return html.escape(text) if text else "—"
+    if num == 0:
         return "—"
-    return f"{v:,.0f}" + (f" {unit}" if unit else "")
+    return f"{num:,.0f}" + (f" {unit}" if unit else "")
 
 
 def nine_grid_html(coverage: dict, client_name: str = "") -> str:
@@ -73,7 +79,7 @@ def life_sheet_html(coverage: dict) -> str:
         color = SECTION_COLORS.get(sec, "#3b8a3e")
         rows = []
         for it in (i for i in COVERAGE_ITEMS if i["section"] == sec):
-            v = coverage.get(it["key"], 0) or 0
+            v = to_number(coverage.get(it["key"])) or 0
             rows.append(f'<div class="hc-row{" zero" if not v else ""}"><span>{it["label"]}</span>'
                         f'<span class="a">{_money(v)}</span></div>')
         boxes.append(f'<div class="hc-box" style="border-color:{color}">'
@@ -89,10 +95,11 @@ def df_to_html(df: pd.DataFrame, money_cols=()) -> str:
         for c in df.columns:
             v = r[c]
             if c in money_cols:
-                cls = "num gap-bad" if c == "缺口" and v and v > 0 else "num"
+                cls = "num gap-bad" if c == "缺口" and (to_number(v) or 0) > 0 else "num"
                 tds.append(f'<td class="{cls}">{_money(v)}</td>')
-            elif isinstance(v, float) and c == "達成率":
-                tds.append(f'<td class="num">{"—" if pd.isna(v) else f"{v:.0%}"}</td>')
+            elif c == "達成率":
+                rate = to_number(v)
+                tds.append(f'<td class="num">{"—" if rate is None else f"{rate:.0%}"}</td>')
             else:
                 tds.append(f"<td>{html.escape('' if v is None or (isinstance(v, float) and pd.isna(v)) else str(v))}</td>")
         body.append("<tr>" + "".join(tds) + "</tr>")
@@ -110,9 +117,9 @@ def full_report_html(client_name: str, policies: pd.DataFrame, coverage: dict,
     parts.append(f"<h1>{html.escape(client_name or '客戶')} 保單健診分析報告</h1>"
                  f"<p>製表日期：{date.today():%Y/%m/%d}　{('服務人員：' + html.escape(agent)) if agent else ''}</p>")
     parts.append("<h2>一、保單總覽</h2>")
-    parts.append(df_to_html(policies.fillna(""), money_cols=("保額", "年繳保費")))
+    parts.append(df_to_html(policies, money_cols=("保額", "年繳保費")))
     if "年繳保費" in policies:
-        total = pd.to_numeric(policies["年繳保費"], errors="coerce").sum()
+        total = sum(to_number(x) or 0 for x in policies["年繳保費"])
         parts.append(f"<p>年繳保費合計：<b>{total:,.0f}</b> 元</p>")
     parts.append("<h2>二、生命保障表</h2>")
     parts.append(nine_grid_html(coverage, client_name))

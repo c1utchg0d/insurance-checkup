@@ -117,9 +117,18 @@ def full_report_html(client_name: str, policies: pd.DataFrame, coverage: dict,
     parts.append(f"<h1>{html.escape(client_name or '客戶')} 保單健診分析報告</h1>"
                  f"<p>製表日期：{date.today():%Y/%m/%d}　{('服務人員：' + html.escape(agent)) if agent else ''}</p>")
     parts.append("<h2>一、保單總覽</h2>")
-    parts.append(df_to_html(policies, money_cols=("保額", "年繳保費")))
-    if "年繳保費" in policies:
-        total = sum(to_number(x) or 0 for x in policies["年繳保費"])
+    pol = policies
+    if "計入保障" in pol.columns:
+        pol = pol[pol["計入保障"].map(lambda v: v is True or str(v) in ("True", "true", "1"))]
+    show_cols = [c for c in ("保險公司", "商品名稱", "險種分類", "險種名稱", "主/附約", "保額",
+                             "年繳保費", "繳費年期", "生效日") if c in pol.columns]
+    pol = pol[show_cols]
+    # 整欄都是空的就不顯示
+    pol = pol[[c for c in show_cols
+               if pol[c].map(lambda x: to_number(x) if c in ("保額", "年繳保費") else str(x or "").strip()).any()]]
+    parts.append(df_to_html(pol, money_cols=("保額", "年繳保費")))
+    if "年繳保費" in pol:
+        total = sum(to_number(x) or 0 for x in pol["年繳保費"])
         parts.append(f"<p>年繳保費合計：<b>{total:,.0f}</b> 元</p>")
     parts.append("<h2>二、生命保障表</h2>")
     parts.append(nine_grid_html(coverage, client_name))

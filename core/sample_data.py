@@ -17,7 +17,12 @@ def sample_policies() -> pd.DataFrame:
         ["範例人壽", "範例重大疾病終身保險", "重大疾病", "主約", 800_000, "元", 32_000, "20年", "2018/02/01", "終身", "台幣"],
         ["範例人壽", "範例美元利率變動型還本終身保險", "保單資產", "主約", 3_000, "美元", 100_000, "6年", "2022/05/01", "終身", "美元"],
     ]
-    return pd.DataFrame(rows, columns=POLICY_COLS)
+    cols = ["保險公司", "商品名稱", "險種分類", "主/附約", "保額", "保額單位", "年繳保費",
+            "繳費年期", "生效日", "保障期間", "幣別"]
+    df = pd.DataFrame(rows, columns=cols).drop(columns=["保障期間"])
+    df["狀態"] = "有效"
+    df["計入保障"] = True
+    return df.reindex(columns=POLICY_COLS).fillna("")
 
 
 def sample_coverage() -> dict[str, float]:

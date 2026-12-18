@@ -114,20 +114,57 @@ NINE_GRID = [
 
 # 商品名稱 → 險種分類（做保單總覽、推薦用）
 POLICY_TYPE_KEYWORDS = [
-    ("長期照顧", ["長期照顧", "長照", "失能扶助", "類長照"]),
+    ("長期照顧", ["長期照顧", "長照", "類長照"]),
+    ("失能給付", ["失能扶助", "失能照護", "失能保險"]),
     ("癌症醫療", ["癌症", "防癌"]),
     ("重大疾病", ["重大疾病", "重大傷病", "特定傷病"]),
     ("實支實付", ["實支", "醫療費用", "住院醫療費用"]),
-    ("意外傷害", ["傷害", "意外"]),
+    ("意外傷害", ["傷害", "意外", "旅行", "旅平", "平安"]),
     ("住院醫療", ["住院", "醫療", "健康保險"]),
     ("保單資產", ["還本", "年金", "儲蓄", "增額", "利率變動", "萬能", "變額", "投資"]),
-    ("壽險保障", ["壽險", "定期", "終身保險"]),
+    ("壽險保障", ["壽險", "人壽保險", "定期", "終身保險", "壽保險"]),
 ]
 
 
-def classify_policy(name: str) -> str:
-    name = name or ""
-    for ptype, kws in POLICY_TYPE_KEYWORDS:
+# 公會/存摺的制式險種分類 → 本平台分類（比商品名稱準，優先使用）
+def _from_official_type(ptype: str, detail: str) -> str | None:
+    p = (ptype or "").replace(" ", "")
+    if not p:
+        return None
+    d = p + detail
+    if p.startswith("年金"):
+        return "保單資產"
+    if p.startswith("人壽"):
+        if "失能" in p:
+            return "失能給付"
+        return "壽險保障"
+    if p.startswith("傷害"):
+        return "意外傷害"
+    if p.startswith("健康"):
+        if "旅行" in p:
+            return "意外傷害"
+        if "防癌" in d or "癌症" in d:
+            return "癌症醫療"
+        if "重大" in d or "傷病" in d:
+            return "重大疾病"
+        if "長期照顧" in d or "長照" in d:
+            return "長期照顧"
+        if "失能" in d:
+            return "失能給付"
+        if "手術" in p:
+            return "手術醫療"
+        if "實支" in p:
+            return "實支實付"
+        return "住院醫療"
+    return None
+
+
+def classify_policy(name: str, ptype: str = "", detail: str = "") -> str:
+    official = _from_official_type(ptype, detail or name or "")
+    if official:
+        return official
+    name = (name or "") + (detail or "")
+    for cat, kws in POLICY_TYPE_KEYWORDS:
         if any(k in name for k in kws):
-            return ptype
+            return cat
     return "其他"

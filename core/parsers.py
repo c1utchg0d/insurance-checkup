@@ -20,6 +20,8 @@ except ImportError:  # pragma: no cover
 
 # ───────────────────────── 共用工具 ─────────────────────────
 NUM_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+# 西元 2024/05/01、民國 114/05/01、114.05.01、114年5月1日
+DATE_RE = re.compile(r"(?<!\d)(?:\d{4}|\d{2,3})\s*[/.\-年]\s*\d{1,2}\s*[/.\-月]\s*\d{1,2}日?")
 
 
 def to_number(val) -> float | None:
@@ -57,8 +59,10 @@ def read_pdf(file_bytes: bytes) -> tuple[str, list[list[list]]]:
 
 
 # ───────────────────────── 保險存摺 → 保單總覽 ─────────────────────────
-POLICY_COLS = ["保險公司", "商品名稱", "險種分類", "主/附約", "保額", "保額單位",
-               "年繳保費", "繳費年期", "生效日", "保障期間", "幣別"]
+POLICY_COLS = ["計入保障", "狀態", "身分", "保險公司", "商品名稱", "險種分類", "通報險種", "險種名稱",
+               "主/附約", "保額", "保額單位", "年繳保費", "繳費年期", "繳別", "生效日", "保單號碼", "幣別"]
+NUMERIC_POLICY_COLS = ("保額", "年繳保費")
+INACTIVE_WORDS = ("失效", "停效", "終止", "解約", "滿期")
 
 _POLICY_HEADER_SYNONYMS = {
     "保險公司": ["保險公司", "公司名稱", "公司"],
@@ -66,11 +70,12 @@ _POLICY_HEADER_SYNONYMS = {
     "主/附約": ["主附約", "主/附約", "契約別"],
     "保額": ["保險金額", "保額", "投保金額"],
     "保額單位": ["單位", "保額單位", "計劃"],
-    "年繳保費": ["年繳保費", "年化保費", "保費", "應繳保費"],
+    "年繳保費": ["年繳保費", "年化保費", "保險費", "保費", "應繳保費"],
     "繳費年期": ["繳費年期", "繳費期間", "繳別"],
     "生效日": ["生效日", "契約生效日", "投保日"],
-    "保障期間": ["保障期間", "保險期間", "到期日", "滿期日"],
     "幣別": ["幣別", "幣值"],
+    "狀態": ["有/失效", "有效", "狀態", "契約狀態"],
+    "繳別": ["繳別", "繳費方式"],
 }
 
 TW_INSURERS = [
@@ -81,10 +86,15 @@ TW_INSURERS = [
 ]
 
 
+_CODE_WORDS = ("代號", "代碼", "號碼", "編號", "序號")
+
+
 def _map_header(header_row: list) -> dict[int, str]:
     mapping = {}
     for idx, cell in enumerate(header_row):
         cell = re.sub(r"\s", "", str(cell or ""))
+        if any(w in cell for w in _CODE_WORDS):  # 保單號碼、險種代號不是商品名稱
+            continue
         for std, syns in _POLICY_HEADER_SYNONYMS.items():
             if std in mapping.values():
                 continue
@@ -131,44 +141,100 @@ def parse_policies_from_text(text: str) -> pd.DataFrame:
         if not m:
             continue
         name = m.group(1)
+        if any(w in name for w in ("公會", "同業", "中心", "說明", "注意")):
+            continue
         rest = line[m.end():]
-        nums = [to_number(x) for x in NUM_RE.findall(rest)]
-        nums = [n for n in nums if n is not None]
+        date_m = DATE_RE.search(rest)
+        # 日期（含民國年 114/05/01）、年期（20年）先拿掉，避免被當成保額或保費
+        rest_clean = DATE_RE.sub(" ", rest)
+        rest_clean = re.sub(r"\d+\s*(?:年期?|歲|個月|月|日|天|次|%)", " ", rest_clean)
+        nums = [to_number(x) for x in re.findall(r"\d[\d,]*(?:\.\d+)?\s*萬?", rest_clean)]
+        nums = [n for n in nums if n is not None and n >= 100]
+        if not company and not nums:  # 沒公司也沒金額，多半是說明文字，不當保單
+            continue
         rows.append({
             "保險公司": company or "",
             "商品名稱": name,
             "保額": nums[0] if nums else None,
             "年繳保費": nums[1] if len(nums) > 1 else None,
+            "生效日": date_m.group() if date_m else None,
         })
-    df = pd.DataFrame(rows).drop_duplicates(subset=["商品名稱"]) if rows else pd.DataFrame()
+    df = (pd.DataFrame(rows).drop_duplicates(subset=["保險公司", "商品名稱", "保額"])
+          if rows else pd.DataFrame())
     return _finalise_policies(df)
 
 
+def _amount(v):
+    """金額欄：日期或年份（例如 114/05/01 被拆出的 114）不算金額。"""
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return None
+    if isinstance(v, str) and DATE_RE.search(v):
+        return None
+    return to_number(v)
+
+
 def _finalise_policies(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
     for col in POLICY_COLS:
         if col not in df.columns:
             df[col] = None
     if df.empty:
         return df[POLICY_COLS]
-    df["保額"] = df["保額"].map(to_number)
-    df["年繳保費"] = df["年繳保費"].map(to_number)
-    df["險種分類"] = df["商品名稱"].map(classify_policy)
+    df["保額"] = df["保額"].map(_amount)
+    df["年繳保費"] = df["年繳保費"].map(_amount)
+    df["險種分類"] = df.apply(lambda r: classify_policy(
+        str(r["商品名稱"] or ""), str(r["通報險種"] or ""), str(r["險種名稱"] or "")), axis=1)
+    # 產險公司賣的認不出險種，多半是傷害險
+    is_pc = df["保險公司"].fillna("").astype(str).str.contains("產物|產險")
+    df.loc[is_pc & (df["險種分類"] == "其他"), "險種分類"] = "意外傷害"
     df["主/附約"] = df.apply(
         lambda r: r["主/附約"] or ("附約" if "附約" in str(r["商品名稱"]) else "主約"), axis=1)
     df["幣別"] = df["幣別"].fillna("").map(lambda x: x or "台幣")
     df["保險公司"] = df.apply(
         lambda r: r["保險公司"] or next((c for c in TW_INSURERS if c in str(r["商品名稱"])), ""),
         axis=1)
+    is_pc = df["保險公司"].fillna("").astype(str).str.contains("產物|產險")
+    df.loc[is_pc & (df["險種分類"] == "其他"), "險種分類"] = "意外傷害"
+    for col in POLICY_COLS:
+        if col not in NUMERIC_POLICY_COLS and col != "計入保障":
+            df[col] = df[col].map(lambda x: "" if x is None or (isinstance(x, float) and pd.isna(x))
+                                  else str(x).replace("\n", "").strip())
+    df["計入保障"] = df.apply(default_include, axis=1)
     return df[POLICY_COLS].reset_index(drop=True)
 
 
+def default_include(r) -> bool:
+    """預設計入保障：有效（或沒寫狀態）且不是『只當要保人』的保單。"""
+    status = str(r.get("狀態") or "")
+    if any(w in status for w in INACTIVE_WORDS):
+        return False
+    return str(r.get("身分") or "") != "要保人"
+
+
+def parse_records_df(tokens: list[dict]) -> pd.DataFrame:
+    from .records import parse_records
+    recs = parse_records(tokens)
+    return _finalise_policies(recs) if not recs.empty else pd.DataFrame()
+
+
 def parse_passbook(file_bytes: bytes) -> tuple[pd.DataFrame, dict, str]:
-    """保險存摺 PDF → (保單總覽, 保障金額, 全文)。"""
+    """保險存摺 / 公會通報資料 PDF → (保單總覽, 保障金額, 全文)。
+
+    先用通用逐筆解析（依制式用語判斷欄位），抓不到再退回表頭對應與逐行比對。
+    """
+    from .records import tokens_from_pdf
     text, tables = read_pdf(file_bytes)
-    policies = parse_policies_from_tables(tables)
+    with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+        policies = parse_records_df(tokens_from_pdf(pdf))
+    # 逐筆解析成功時，保障額度由保單推算（較準）；否則才用關鍵字從全文抓
+    has_official = not policies.empty and (policies["通報險種"] != "").any()
+    coverage = {} if has_official else None
+    if policies.empty:
+        policies = parse_policies_from_tables(tables)
     if policies.empty:
         policies = parse_policies_from_text(text)
-    coverage = extract_coverage(text)
+    if coverage is None:
+        coverage = extract_coverage(text)
     return policies, coverage, text
 
 
@@ -332,9 +398,16 @@ def image_text(file_bytes: bytes) -> tuple[str, list]:
 def parse_passbook_image(file_bytes: bytes) -> tuple[pd.DataFrame, dict, str]:
     """保險存摺截圖 / 照片 → (保單總覽, 保障金額, 辨識文字)。"""
     from .ocr import rows_to_grid
+    from .records import tokens_from_ocr
     text, rows = image_text(file_bytes)
+    policies = parse_records_df(tokens_from_ocr([b for r in rows for b in r]))
+    if not policies.empty:
+        # 有制式險種分類（公會通報格式）時，保障由保單推算；否則仍用關鍵字抓
+        has_official = (policies["通報險種"] != "").any()
+        return policies, ({} if has_official else extract_coverage(text)), text
     grid = rows_to_grid(rows, _policy_header)
-    policies = parse_policies_from_tables([grid]) if grid else pd.DataFrame()
+    if grid:
+        policies = parse_policies_from_tables([grid])
     if policies.empty:
         policies = parse_policies_from_text(text)
     return policies, extract_coverage(text), text

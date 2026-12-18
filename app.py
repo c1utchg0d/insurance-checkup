@@ -7,11 +7,11 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from core.analysis import coverage_frame, gap_summary
+from core.analysis import coverage_frame, estimate_coverage, gap_summary
 from core.categories import COVERAGE_ITEMS, classify_policy
 from core.charts import fmt_money, illustration_chart, key_point_table
 from core.ocr import IMAGE_TYPES, is_image
-from core.parsers import (ILLUS_COLS, POLICY_COLS, extract_coverage, image_text,
+from core.parsers import (ILLUS_COLS, POLICY_COLS, to_number, extract_coverage, image_text,
                           normalise_illustration, parse_illustration,
                           parse_illustration_image, parse_passbook, parse_passbook_image,
                           read_pdf)
@@ -30,6 +30,13 @@ ss.setdefault("illus", {})          # {名稱: DataFrame}
 ss.setdefault("illus_raw", {})      # 照片辨識出但認不出表頭的數字表
 ss.setdefault("parsed_files", set())
 ss.setdefault("raw_text", "")
+
+
+def dedupe_policies(df: pd.DataFrame) -> pd.DataFrame:
+    """多張照片拍到同一頁時，完全相同的保單列只留一筆。"""
+    keys = [c for c in ("身分", "保單號碼", "通報險種", "險種名稱", "保額", "生效日", "狀態", "商品名稱")
+            if c in df.columns]
+    return df.drop_duplicates(subset=keys).reset_index(drop=True) if keys else df
 
 
 def merge_coverage(new: dict):
@@ -124,7 +131,8 @@ with tabs[0]:
                     add_policies(pol)
                     merge_coverage(cov)
                     ss.raw_text += f"\n\n===== {f.name} =====\n{text}"
-                    msgs.append(f"✅ {f.name}：抓到 {len(pol)} 張保單、{len(cov)} 個保障項目")
+                    n_in = int(pol["計入保障"].sum()) if "計入保障" in pol and len(pol) else 0
+                    msgs.append(f"✅ {f.name}：抓到 {len(pol)} 筆保單／險種（{n_in} 筆有效並計入保障）")
                 except Exception as e:  # noqa: BLE001
                     msgs.append(f"⚠️ {f.name} 解析失敗：{e}")
                 ss.parsed_files.add(f.name)
@@ -171,6 +179,9 @@ with tabs[0]:
                 except Exception as e:  # noqa: BLE001
                     msgs.append(f"⚠️ {f.name} 解析失敗：{e}")
                 ss.parsed_files.add(f.name)
+        if passbooks:
+            ss.policies = dedupe_policies(ss.policies)
+            merge_coverage(estimate_coverage(ss.policies))
         for m in msgs or ["沒有新的檔案要分析"]:
             st.write(m)
         st.info("自動抓取不一定完整（照片、手寫字特別容易出錯），請到 ②③⑤ 分頁檢查並直接修改數字。")
@@ -182,27 +193,46 @@ with tabs[0]:
 # ───────────────────────── ② 保單總覽 ─────────────────────────
 with tabs[1]:
     st.subheader("客戶保單總覽表")
-    st.caption("可直接修改、新增或刪除列（表格最下方可新增）")
-    ss.policies = st.data_editor(
-        ss.policies.reindex(columns=POLICY_COLS), num_rows="dynamic", width="stretch",
-        key="ed_policies",
+    st.caption("勾選「計入保障」的保單才會算進生命保障表（預設：有效、且客戶是被保險人）。"
+               "表格可直接修改、新增或刪除列；改完到 ③ 按「依保單重新推算」。")
+    pol_all = ss.policies.reindex(columns=POLICY_COLS).copy()
+    for col in ("保額", "年繳保費"):  # 確保是數字欄，空白或文字一律轉成數字或空值
+        pol_all[col] = pd.to_numeric(pol_all[col].map(to_number), errors="coerce")
+    pol_all["計入保障"] = pol_all["計入保障"].map(lambda v: v is True or str(v) in ("True", "true", "1"))
+    for col in POLICY_COLS:
+        if col not in ("保額", "年繳保費", "計入保障"):
+            pol_all[col] = pol_all[col].map(
+                lambda x: "" if x is None or (isinstance(x, float) and pd.isna(x)) else str(x))
+    hide = st.toggle("只顯示計入保障的保單（隱藏失效、只當要保人的）", value=True)
+    mask = pol_all["計入保障"] if hide else pd.Series(True, index=pol_all.index)
+    edited = st.data_editor(
+        pol_all[mask], num_rows="dynamic", width="stretch", key=f"ed_policies_{hide}",
         column_config={
+            "計入保障": st.column_config.CheckboxColumn(default=True),
             "保額": st.column_config.NumberColumn(format="%,.0f"),
             "年繳保費": st.column_config.NumberColumn(format="%,.0f"),
             "險種分類": st.column_config.SelectboxColumn(options=[
                 "壽險保障", "保單資產", "長期照顧", "住院醫療", "實支實付", "重大疾病",
-                "手術醫療", "意外傷害", "癌症醫療", "其他"]),
+                "手術醫療", "意外傷害", "癌症醫療", "失能給付", "其他"]),
+            "身分": st.column_config.SelectboxColumn(options=["", "被保險人", "要保人"]),
         })
+    ss.policies = pd.concat([edited, pol_all[~mask]]).reset_index(drop=True)
     if not ss.policies.empty:
-        prem = pd.to_numeric(ss.policies["年繳保費"], errors="coerce")
-        m1, m2, m3 = st.columns(3)
-        m1.metric("保單數", len(ss.policies))
-        m2.metric("年繳保費合計", f"{prem.sum():,.0f} 元")
-        m3.metric("月平均", f"{prem.sum() / 12:,.0f} 元")
-        by_type = ss.policies.assign(年繳保費=prem).groupby("險種分類")["年繳保費"].sum()
-        if by_type.sum() > 0:
-            st.caption("各險種年繳保費")
-            st.bar_chart(by_type, horizontal=True, color="#257de0")
+        inc = ss.policies["計入保障"].map(lambda v: v is True)
+        prem = pd.to_numeric(ss.policies.loc[inc, "年繳保費"], errors="coerce")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("計入保障", f"{int(inc.sum())} 筆")
+        m2.metric("全部資料", f"{len(ss.policies)} 筆")
+        if prem.notna().any():
+            m3.metric("年繳保費合計", f"{prem.sum():,.0f} 元")
+            m4.metric("月平均", f"{prem.sum() / 12:,.0f} 元")
+            by_type = ss.policies[inc].assign(年繳保費=prem).groupby("險種分類")["年繳保費"].sum()
+            if by_type.sum() > 0:
+                st.caption("各險種年繳保費")
+                st.bar_chart(by_type, horizontal=True, color="#257de0")
+        else:
+            m3.metric("年繳保費合計", "—")
+            st.caption("這份資料沒有保費欄位（公會通報資料不含保費），需要的話請在「年繳保費」欄手動填入。")
 
 # ───────────────────────── ③ 生命保障表 ─────────────────────────
 with tabs[2]:
@@ -211,14 +241,20 @@ with tabs[2]:
         st.html(nine_grid_html(ss.coverage, ss.client))
     with right:
         st.subheader("已保額度（可修改）")
+        st.caption("依保單總覽的險種、險種名稱、保額自動推估，請對照條款修正。")
+        if st.button("依保單總覽重新推算", help="會用目前 ② 勾選計入保障的保單重新計算，覆蓋這張表"):
+            ss.coverage = estimate_coverage(ss.policies)
+            ss.pop("ed_cov", None)
+            st.rerun()
         cov_edit = pd.DataFrame([{
             "key": it["key"], "區塊": it["section"], "項目": it["label"], "單位": it["unit"],
-            "已保額度": float(ss.coverage.get(it["key"], 0) or 0)} for it in COVERAGE_ITEMS])
+            "已保額度": to_number(ss.coverage.get(it["key"])) or 0.0} for it in COVERAGE_ITEMS])
         edited = st.data_editor(
             cov_edit, hide_index=True, width="stretch", height=420, key="ed_cov",
             disabled=["key", "區塊", "項目", "單位"], column_order=["區塊", "項目", "單位", "已保額度"],
             column_config={"已保額度": st.column_config.NumberColumn(format="%,.0f", min_value=0)})
-        ss.coverage = {r.key: r.已保額度 for r in edited.itertuples() if r.已保額度}
+        ss.coverage = {r.key: float(r.已保額度) for r in edited.itertuples()
+                       if pd.notna(r.已保額度) and r.已保額度}
     st.subheader("保障明細")
     st.html(life_sheet_html(ss.coverage))
 
@@ -239,15 +275,15 @@ with tabs[3]:
             st.rerun()
     need_df = pd.DataFrame([{
         "key": it["key"], "區塊": it["section"], "項目": it["label"], "單位": it["unit"],
-        "已保額度": float(ss.coverage.get(it["key"], 0) or 0),
-        "需求額度": float(ss.needs.get(it["key"], it["need"]))} for it in COVERAGE_ITEMS])
+        "已保額度": to_number(ss.coverage.get(it["key"])) or 0.0,
+        "需求額度": to_number(ss.needs.get(it["key"], it["need"])) or 0.0} for it in COVERAGE_ITEMS])
     edited = st.data_editor(
         need_df, hide_index=True, width="stretch", height=420, key="ed_needs",
         disabled=["key", "區塊", "項目", "單位", "已保額度"],
         column_order=["區塊", "項目", "單位", "已保額度", "需求額度"],
         column_config={"已保額度": st.column_config.NumberColumn(format="%,.0f"),
                        "需求額度": st.column_config.NumberColumn(format="%,.0f", min_value=0)})
-    ss.needs = {r.key: r.需求額度 for r in edited.itertuples()}
+    ss.needs = {r.key: (float(r.需求額度) if pd.notna(r.需求額度) else 0.0) for r in edited.itertuples()}
 
     cov_df = coverage_frame(ss.coverage, ss.needs)
     gaps = gap_summary(cov_df)
